@@ -1,10 +1,15 @@
-// 颜值打分 · 纯前端 AI 几何美学评分
-// Google MediaPipe Face Landmarker（478 个 3D 关键点 + blendshapes），全部在浏览器本地运行。
+// 颜值打分 v2 · 100% 本地运行
+// 1) Google MediaPipe Face Landmarker：478 个 3D 关键点 + 头部姿态矩阵 + blendshapes
+// 2) SCUT-FBP5500 ResNet-18 颜值回归模型（FP16 ONNX，托管在本站 models/），通过 onnxruntime-web 在浏览器中推理
 
 const MP_VERSION = "1.5.0";
 const MP_ESM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERSION + "/vision_bundle.mjs";
 const MP_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERSION + "/wasm";
 const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const ORT_VERSION = "1.31.1";
+const ORT_ESM = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/ort.wasm.min.mjs";
+const ORT_DIST = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/";
+const BEAUTY_MODEL = "models/scut_resnet18_beauty_fp16.onnx";
 const MAX_SIDE = 1024;
 
 const $ = (id) => document.getElementById(id);
@@ -20,11 +25,14 @@ const els = {
   btnToggle: $("btnToggleLandmarks"), toggleText: $("toggleText"), legend: $("legend"),
   ringFg: $("ringFg"), scoreNum: $("scoreNum"), badge: $("badge"), comment: $("comment"),
   poseNote: $("poseNote"), subs: $("subs"), btnAgain: $("btnAgain"),
+  cropCanvas: $("cropCanvas"), aiRaw: $("aiRaw"),
 };
 
 // ---------------------------------------------------------------- 模型加载
-let landmarkerPromise = null;
 let mpModule = null;
+let landmarkerPromise = null;
+let ort = null;
+let beautyPromise = null;
 
 function setModelStatus(state, text) {
   els.modelStatus.classList.remove("ready", "loading", "error");
@@ -33,7 +41,6 @@ function setModelStatus(state, text) {
 }
 
 async function createLandmarker() {
-  setModelStatus("loading", "正在加载 AI 模型（首次约需几秒）…");
   if (!mpModule) mpModule = await import(/* @vite-ignore */ MP_ESM);
   const { FaceLandmarker, FilesetResolver } = mpModule;
   const fileset = await FilesetResolver.forVisionTasks(MP_WASM);
@@ -45,40 +52,66 @@ async function createLandmarker() {
     outputFacialTransformationMatrixes: true,
     minFaceDetectionConfidence: 0.5,
   });
-  let lm;
   try {
-    lm = await FaceLandmarker.createFromOptions(fileset, opts("GPU"));
+    return await FaceLandmarker.createFromOptions(fileset, opts("GPU"));
   } catch (e) {
     console.warn("GPU delegate 不可用，改用 CPU", e);
-    lm = await FaceLandmarker.createFromOptions(fileset, opts("CPU"));
+    return await FaceLandmarker.createFromOptions(fileset, opts("CPU"));
   }
-  setModelStatus("ready", "AI 模型已就绪 · 本地分析");
-  return lm;
+}
+
+async function createBeautySession() {
+  if (!ort) ort = await import(/* @vite-ignore */ ORT_ESM);
+  ort.env.wasm.wasmPaths = ORT_DIST;
+  // GitHub Pages 无法设置 COOP/COEP，使用单线程 WASM，兼容所有手机浏览器
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.proxy = false;
+  const resp = await fetch(BEAUTY_MODEL);
+  if (!resp.ok) throw new Error("beauty model HTTP " + resp.status);
+  const buf = await resp.arrayBuffer();
+  return await ort.InferenceSession.create(buf, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
 }
 
 function getLandmarker() {
   if (!landmarkerPromise) {
-    landmarkerPromise = createLandmarker().catch((e) => {
-      landmarkerPromise = null;
-      setModelStatus("error", "AI 模型加载失败，请检查网络后重试");
-      throw e;
-    });
+    landmarkerPromise = createLandmarker().catch((e) => { landmarkerPromise = null; throw e; });
   }
   return landmarkerPromise;
 }
-
-// 空闲时预加载模型，加快首次测分
-if ("requestIdleCallback" in window) {
-  requestIdleCallback(() => getLandmarker().catch(() => {}), { timeout: 3000 });
-} else {
-  setTimeout(() => getLandmarker().catch(() => {}), 1200);
+function getBeautySession() {
+  if (!beautyPromise) {
+    beautyPromise = createBeautySession().catch((e) => { beautyPromise = null; throw e; });
+  }
+  return beautyPromise;
 }
 
-// ---------------------------------------------------------------- 图片读取（处理 EXIF 方向 + 限制尺寸）
+let modelsReady = false;
+async function loadAllModels(onProgress) {
+  setModelStatus("loading", "正在加载 AI 模型（首次约需几秒）…");
+  try {
+    if (onProgress) onProgress("正在加载人脸关键点模型…");
+    const lm = await getLandmarker();
+    if (onProgress) onProgress("正在加载 SCUT-FBP5500 颜值神经网络…");
+    const session = await getBeautySession();
+    modelsReady = true;
+    setModelStatus("ready", "AI 模型已就绪 · 全部本地分析");
+    return { lm, session };
+  } catch (e) {
+    setModelStatus("error", "AI 模型加载失败，请检查网络后重试");
+    throw e;
+  }
+}
+
+if ("requestIdleCallback" in window) {
+  requestIdleCallback(() => loadAllModels().catch(() => {}), { timeout: 3000 });
+} else {
+  setTimeout(() => loadAllModels().catch(() => {}), 1200);
+}
+
+// ---------------------------------------------------------------- 图片读取（EXIF 方向 + 限制尺寸）
 async function fileToCanvas(file) {
   let source = null;
   let revoke = null;
-  // 优先 createImageBitmap：现代 Safari / Chrome 默认按 EXIF 方向摆正
   if (typeof createImageBitmap === "function") {
     try {
       source = await createImageBitmap(file, { imageOrientation: "from-image" });
@@ -87,7 +120,6 @@ async function fileToCanvas(file) {
     }
   }
   if (!source) {
-    // 兜底：<img> 元素解码，浏览器会自动应用 EXIF 方向
     const url = URL.createObjectURL(file);
     revoke = () => URL.revokeObjectURL(url);
     try {
@@ -117,14 +149,13 @@ async function fileToCanvas(file) {
   return canvas;
 }
 
-// ---------------------------------------------------------------- 几何工具
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+// ---------------------------------------------------------------- 工具
+const dist3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
+const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-// 高斯相似度：value 偏离 ideal 越远得分越低（0~1）
 const gauss = (value, ideal, sigma) => Math.exp(-0.5 * Math.pow((value - ideal) / sigma, 2));
+const median = (arr) => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
 
-// 关键点索引（MediaPipe 478 点）
 const IDX = {
   foreheadTop: 10, chin: 152,
   browMid: 9, noseBridgeTop: 168, noseTip: 1, subnasale: 2,
@@ -138,10 +169,343 @@ const IDX = {
   irisL: 468, irisR: 473,
 };
 
-// ---------------------------------------------------------------- 评分计算
-function analyze(canvas, result) {
+// 皮肤区域多边形（MediaPipe 关键点索引）
+const SKIN_REGIONS = {
+  forehead: [109, 10, 338, 337, 336, 285, 8, 55, 107, 108],
+  cheekL: [50, 101, 118, 117, 123, 147, 187, 205, 36],
+  cheekR: [280, 330, 347, 346, 352, 376, 411, 425, 266],
+};
+
+// ---------------------------------------------------------------- 姿态矩阵
+// MediaPipe 的 4x4 变换矩阵把标准人脸模型变换到相机坐标；列主序存储。
+function readMatrix(m) {
+  const d = m.data || m;
+  const R = [
+    [d[0], d[4], d[8]],
+    [d[1], d[5], d[9]],
+    [d[2], d[6], d[10]],
+  ];
+  return R;
+}
+
+function poseAngles(R) {
+  // R = Rz(roll) · Ry(yaw) · Rx(pitch)
+  const yaw = Math.asin(clamp(-R[2][0], -1, 1));
+  const pitch = Math.atan2(R[2][1], R[2][2]);
+  const roll = Math.atan2(R[1][0], R[0][0]);
+  const deg = 180 / Math.PI;
+  return { yaw: yaw * deg, pitch: pitch * deg, roll: roll * deg };
+}
+
+// 把 3D 关键点反旋转回正面姿态坐标系
+function poseNormalize(P, R) {
+  const c = P.reduce((s, p) => ({ x: s.x + p.x, y: s.y + p.y, z: s.z + p.z }), { x: 0, y: 0, z: 0 });
+  c.x /= P.length; c.y /= P.length; c.z /= P.length;
+  return P.map((p) => {
+    const v = [p.x - c.x, p.y - c.y, p.z - c.z];
+    // C = R · v（在 SCUT 测试集上验证：该方向能抵消头部旋转，且与人工评分相关性最高）
+    return {
+      x: R[0][0] * v[0] + R[0][1] * v[1] + R[0][2] * v[2],
+      y: R[1][0] * v[0] + R[1][1] * v[1] + R[1][2] * v[2],
+      z: R[2][0] * v[0] + R[2][1] * v[1] + R[2][2] * v[2],
+    };
+  });
+}
+
+// ---------------------------------------------------------------- 对齐裁剪（与 SCUT-FBP5500 取景一致）
+const BOX = { bw: 0.559, bh: 0.647, bcx: 0.505, bcy: 0.566 };
+
+function alignedCrop(canvas, P, rollDeg) {
   const W = canvas.width, H = canvas.height;
-  // 多人脸时取最大的一张
+  const rot = document.createElement("canvas");
+  rot.width = W; rot.height = H;
+  const rctx = rot.getContext("2d");
+  rctx.fillStyle = "#ffffff";
+  rctx.fillRect(0, 0, W, H);
+  rctx.imageSmoothingQuality = "high";
+  const a = (rollDeg * Math.PI) / 180; // 画布 rotate 方向与 PIL rotate(-roll) 一致
+  const cx = W / 2, cy = H / 2;
+  rctx.translate(cx, cy);
+  rctx.rotate(a);
+  rctx.translate(-cx, -cy);
+  rctx.drawImage(canvas, 0, 0);
+
+  // 同样的旋转作用在关键点上
+  const Q = P.map((p) => {
+    const x = p.x - cx, y = p.y - cy;
+    return { x: cx + Math.cos(a) * x - Math.sin(a) * y, y: cy + Math.sin(a) * x + Math.cos(a) * y };
+  });
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const q of Q) { xmin = Math.min(xmin, q.x); xmax = Math.max(xmax, q.x); ymin = Math.min(ymin, q.y); ymax = Math.max(ymax, q.y); }
+  const fw = xmax - xmin, fh = ymax - ymin;
+  const side = (fw / BOX.bw + fh / BOX.bh) / 2;
+  const fcx = (xmin + xmax) / 2, fcy = (ymin + ymax) / 2;
+  const left = fcx - BOX.bcx * side, top = fcy - BOX.bcy * side;
+
+  // 对应训练预处理：缩放到 256×256 后中心裁剪 224×224
+  const sq = document.createElement("canvas");
+  sq.width = 256; sq.height = 256;
+  const sctx = sq.getContext("2d");
+  sctx.fillStyle = "#ffffff";
+  sctx.fillRect(0, 0, 256, 256);
+  sctx.imageSmoothingEnabled = true;
+  sctx.imageSmoothingQuality = "high";
+  sctx.drawImage(rot, left, top, side, side, 0, 0, 256, 256);
+  const out = document.createElement("canvas");
+  out.width = 224; out.height = 224;
+  const octx = out.getContext("2d", { willReadFrequently: true });
+  octx.drawImage(sq, 16, 16, 224, 224, 0, 0, 224, 224);
+  rot.width = 0; rot.height = 0; sq.width = 0; sq.height = 0;
+  return out;
+}
+
+const IMAGENET_MEAN = [0.485, 0.456, 0.406];
+const IMAGENET_STD = [0.229, 0.224, 0.225];
+
+function toTensorData(crop, mirror) {
+  const d = crop.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, 224, 224).data;
+  const out = new Float32Array(3 * 224 * 224);
+  const plane = 224 * 224;
+  for (let y = 0; y < 224; y++) {
+    for (let x = 0; x < 224; x++) {
+      const sx = mirror ? 223 - x : x;
+      const i = (y * 224 + sx) * 4;
+      const o = y * 224 + x;
+      for (let c = 0; c < 3; c++) out[c * plane + o] = (d[i + c] / 255 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+    }
+  }
+  return out;
+}
+
+async function runBeautyModel(session, crop) {
+  const scores = [];
+  for (const mirror of [false, true]) {
+    const t = new ort.Tensor("float32", toTensorData(crop, mirror), [1, 3, 224, 224]);
+    const res = await session.run({ input: t });
+    scores.push(res.score.data[0]);
+  }
+  return { raw: (scores[0] + scores[1]) / 2, single: scores[0], mirror: scores[1] };
+}
+
+// ---------------------------------------------------------------- 皮肤区域分析
+function pointInPoly(x, y, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y, xj = poly[j].x, yj = poly[j].y;
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function skinAnalysis(canvas, P) {
+  const W = canvas.width, H = canvas.height;
+  let img;
+  try { img = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, W, H); }
+  catch (e) { return null; }
+  const data = img.data;
+  const regionStats = {};
+  for (const [name, ids] of Object.entries(SKIN_REGIONS)) {
+    const poly = ids.map((i) => P[i]);
+    let minX = W, maxX = 0, minY = H, maxY = 0;
+    for (const p of poly) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
+    minX = Math.max(0, Math.floor(minX)); maxX = Math.min(W - 1, Math.ceil(maxX));
+    minY = Math.max(0, Math.floor(minY)); maxY = Math.min(H - 1, Math.ceil(maxY));
+    const lum = [], rs = [], gs = [], bs = [];
+    const mask = new Uint8Array(W * H);
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (!pointInPoly(x + 0.5, y + 0.5, poly)) continue;
+        const i = (y * W + x) * 4;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // 排除明显非皮肤像素（过暗的阴影/头发、过曝）
+        if (l < 25 || l > 250) continue;
+        mask[y * W + x] = 1;
+        lum.push(l); rs.push(r); gs.push(g); bs.push(b);
+      }
+    }
+    if (lum.length < 20) { regionStats[name] = null; continue; }
+    const meanL = lum.reduce((s, v) => s + v, 0) / lum.length;
+    // 平滑度：相邻像素亮度差的平均绝对偏差（越大纹理/瑕疵越明显），用亮度归一
+    let diffSum = 0, diffN = 0;
+    for (let y = minY; y < maxY; y++) {
+      for (let x = minX; x < maxX; x++) {
+        const k = y * W + x;
+        if (!mask[k]) continue;
+        const l0 = 0.2126 * data[k * 4] + 0.7152 * data[k * 4 + 1] + 0.0722 * data[k * 4 + 2];
+        if (mask[k + 1]) { const l1 = 0.2126 * data[(k + 1) * 4] + 0.7152 * data[(k + 1) * 4 + 1] + 0.0722 * data[(k + 1) * 4 + 2]; diffSum += Math.abs(l1 - l0); diffN++; }
+        if (mask[k + W]) { const l1 = 0.2126 * data[(k + W) * 4] + 0.7152 * data[(k + W) * 4 + 1] + 0.0722 * data[(k + W) * 4 + 2]; diffSum += Math.abs(l1 - l0); diffN++; }
+      }
+    }
+    const sorted = [...lum].sort((a, b) => a - b);
+    const p10 = sorted[Math.floor(sorted.length * 0.1)], p90 = sorted[Math.floor(sorted.length * 0.9)];
+    const meanR = rs.reduce((s, v) => s + v, 0) / rs.length;
+    const meanB = bs.reduce((s, v) => s + v, 0) / bs.length;
+    regionStats[name] = {
+      n: lum.length, meanL, spread: p90 - p10,
+      texture: diffN ? (diffSum / diffN) / Math.max(meanL, 1) * 100 : 0,
+      warmth: (meanR - meanB) / Math.max(meanR + meanB, 1),
+    };
+  }
+  const valid = Object.values(regionStats).filter(Boolean);
+  if (!valid.length) return null;
+  const avg = (k) => valid.reduce((s, r) => s + r[k], 0) / valid.length;
+  const cheeks = [regionStats.cheekL, regionStats.cheekR].filter(Boolean);
+  const sideDiff = cheeks.length === 2 ? Math.abs(cheeks[0].meanL - cheeks[1].meanL) / Math.max((cheeks[0].meanL + cheeks[1].meanL) / 2, 1) : 0.1;
+  return {
+    brightness: avg("meanL") / 255,
+    evenness: avg("spread") / 255,   // 肤色均匀度：越小越均匀
+    texture: avg("texture"),         // 局部纹理：越小越细腻
+    warmth: avg("warmth"),
+    sideDiff,                        // 左右脸光照差异
+    regions: regionStats,
+  };
+}
+
+// ---------------------------------------------------------------- 评分
+function analyzeGeometry(canvas, result, faceIdx) {
+  const W = canvas.width, H = canvas.height;
+  const raw = result.faceLandmarks[faceIdx];
+  const P = raw.map((p) => ({ x: p.x * W, y: p.y * H, z: (p.z || 0) * W }));
+  const mats = result.facialTransformationMatrixes;
+  let R;
+  if (mats && mats[faceIdx]) {
+    R = readMatrix(mats[faceIdx]);
+  } else {
+    R = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  }
+  const pose = poseAngles(R);
+  // 姿态归一化后的 3D 关键点（抵消 yaw / pitch / roll）
+  const N = poseNormalize(P, R);
+  const n = (k) => N[IDX[k]];
+
+  // 中线
+  const axisKeys = ["foreheadTop", "browMid", "noseBridgeTop", "noseTip", "subnasale", "lipTop", "chin"];
+  const midX = median(axisKeys.map((k) => n(k).x));
+  const faceW = Math.abs(n("cheekR").x - n("cheekL").x);
+  const faceH = Math.abs(n("chin").y - n("foreheadTop").y);
+
+  // 1. 3D 对称度
+  const pairs = [
+    ["eyeL_out", "eyeR_out"], ["eyeL_in", "eyeR_in"], ["eyeL_top", "eyeR_top"], ["eyeL_bot", "eyeR_bot"],
+    ["browL_mid", "browR_mid"], ["browL_out", "browR_out"], ["browL_in", "browR_in"],
+    ["cheekL", "cheekR"], ["templeL", "templeR"], ["noseL", "noseR"],
+    ["mouthL", "mouthR"], ["jawL", "jawR"], ["jawL2", "jawR2"], ["jawL3", "jawR3"],
+  ];
+  if (N.length > 473) pairs.push(["irisL", "irisR"]);
+  let asymSum = 0;
+  for (const [a, b] of pairs) {
+    const dl = Math.abs(n(a).x - midX), dr = Math.abs(n(b).x - midX);
+    const horiz = Math.abs(dl - dr) / ((dl + dr) / 2 + 1e-6);
+    const vert = Math.abs(n(a).y - n(b).y) / (faceH + 1e-6);
+    const depth = Math.abs(n(a).z - n(b).z) / (faceW + 1e-6);
+    asymSum += horiz * 0.5 + vert * 1.8 + depth * 0.6;
+  }
+  const asym = asymSum / pairs.length;
+  const symQ = Math.exp(-asym / 0.15);
+
+  // 2. 三庭
+  const upper = Math.abs(n("browMid").y - n("foreheadTop").y);
+  const middle = Math.abs(n("subnasale").y - n("browMid").y);
+  const lower = Math.abs(n("chin").y - n("subnasale").y);
+  const ts = upper + middle + lower + 1e-6;
+  const thirds = [upper / ts, middle / ts, lower / ts];
+  const idealThirds = [0.205, 0.385, 0.41];
+  const thirdsDev = Math.sqrt(thirds.reduce((s, v, i) => s + Math.pow(v - idealThirds[i], 2), 0) / 3);
+  const thirdsQ = Math.exp(-thirdsDev / 0.06);
+
+  // 3. 五眼
+  const leftSide = n("cheekL").x < n("cheekR").x;
+  const outerL = leftSide ? n("cheekL") : n("cheekR");
+  const outerR = leftSide ? n("cheekR") : n("cheekL");
+  const eLo = leftSide ? n("eyeL_out") : n("eyeR_out");
+  const eLi = leftSide ? n("eyeL_in") : n("eyeR_in");
+  const eRi = leftSide ? n("eyeR_in") : n("eyeL_in");
+  const eRo = leftSide ? n("eyeR_out") : n("eyeL_out");
+  const seg = [Math.abs(eLo.x - outerL.x), Math.abs(eLi.x - eLo.x), Math.abs(eRi.x - eLi.x), Math.abs(eRo.x - eRi.x), Math.abs(outerR.x - eRo.x)];
+  const eyeW = (seg[1] + seg[3]) / 2 + 1e-6;
+  const fifths = seg.map((s) => s / eyeW);
+  const fifthsDev =
+    Math.abs(fifths[2] - 1.0) * 0.9 + Math.abs(fifths[1] - fifths[3]) * 0.8 +
+    Math.abs((fifths[0] + fifths[4]) / 2 - 0.9) * 0.5 + Math.abs(fifths[0] - fifths[4]) * 0.5;
+  const fifthsQ = Math.exp(-fifthsDev / 0.55);
+  const propQ = Math.sqrt(thirdsQ * fifthsQ);
+
+  // 4. 五官 / 下颌协调（并入对称维度的辅助参考）
+  const eyeRatio = (dist3(n("eyeL_out"), n("eyeL_in")) / (dist3(n("eyeL_top"), n("eyeL_bot")) + 1e-6) +
+    dist3(n("eyeR_out"), n("eyeR_in")) / (dist3(n("eyeR_top"), n("eyeR_bot")) + 1e-6)) / 2;
+  const jawToFace = dist3(n("jawL"), n("jawR")) / (faceW + 1e-6);
+  const faceRatio = faceH / (faceW + 1e-6);
+
+  // 5. 表情
+  const bs = {};
+  const blends = result.faceBlendshapes && result.faceBlendshapes[faceIdx];
+  if (blends && blends.categories) for (const cat of blends.categories) bs[cat.categoryName] = cat.score;
+  const smile = ((bs.mouthSmileLeft || 0) + (bs.mouthSmileRight || 0)) / 2;
+  const blink = ((bs.eyeBlinkLeft || 0) + (bs.eyeBlinkRight || 0)) / 2;
+  const frown = ((bs.mouthFrownLeft || 0) + (bs.mouthFrownRight || 0)) / 2 + 0.3 * ((bs.browDownLeft || 0) + (bs.browDownRight || 0));
+  const smileAsym = Math.abs((bs.mouthSmileLeft || 0) - (bs.mouthSmileRight || 0));
+
+  return {
+    P, N, R, pose, midX,
+    asym, symQ, thirds, thirdsQ, fifths, fifthsQ, propQ,
+    eyeRatio, jawToFace, faceRatio,
+    smile, blink, frown, smileAsym,
+  };
+}
+
+// 把 0~1 的质量映射到 60~99
+const qToScore = (q) => Math.round(clamp(62 + 37 * clamp(q, 0, 1), 60, 99));
+
+// SCUT 模型输出（约 1.5~4.6，数据集 1~5 分）→ 展示分
+function aiToScore(raw) {
+  const t = clamp((raw - 1.75) / (4.45 - 1.75), 0, 1);
+  // 轻微的 S 曲线，让中间段更有区分度
+  const s = 0.5 - 0.5 * Math.cos(Math.PI * t);
+  const mixed = 0.65 * t + 0.35 * s;
+  return Math.round(clamp(64 + 34 * mixed, 62, 98));
+}
+
+function percentileText(raw) {
+  // 基于 SCUT-FBP5500 测试集（2200 张）模型输出分布的近似百分位
+  const table = [[1.94, 1], [2.23, 5], [2.37, 10], [2.57, 25], [2.78, 50], [3.43, 75], [3.95, 90], [4.11, 95], [4.3, 99]];
+  if (raw <= table[0][0]) return 1;
+  for (let i = 1; i < table.length; i++) {
+    if (raw <= table[i][0]) {
+      const [x0, p0] = table[i - 1], [x1, p1] = table[i];
+      return Math.round(p0 + ((raw - x0) / (x1 - x0)) * (p1 - p0));
+    }
+  }
+  return 99;
+}
+
+function skinQuality(skin) {
+  if (!skin) return { q: 0.6, parts: null };
+  const evenQ = Math.exp(-Math.max(0, skin.evenness - 0.06) / 0.16);
+  const smoothQ = Math.exp(-Math.max(0, skin.texture - 1.2) / 3.0);
+  const lightQ = gauss(skin.brightness, 0.62, 0.2);
+  const uniformQ = Math.exp(-skin.sideDiff / 0.22);
+  const warmQ = gauss(skin.warmth, 0.2, 0.14);
+  const q = evenQ * 0.25 + smoothQ * 0.25 + lightQ * 0.2 + uniformQ * 0.18 + warmQ * 0.12;
+  return { q, parts: { evenQ, smoothQ, lightQ, uniformQ, warmQ } };
+}
+
+function expressionQuality(g, skinInfo) {
+  const smileQ = clamp(smileCurve(g.smile), 0, 1);
+  const openQ = clamp(1 - g.blink / 0.6, 0, 1);
+  const calmQ = clamp(1 - g.frown / 0.5, 0, 1);
+  const glow = skinInfo.parts ? skinInfo.parts.lightQ : 0.7;
+  return smileQ * 0.4 + openQ * 0.25 + calmQ * 0.15 + glow * 0.2;
+}
+function smileCurve(smile) {
+  // 自然微笑最好，完全无表情略低
+  return 0.45 + 0.55 * clamp(smile / 0.5, 0, 1);
+}
+
+const WEIGHTS = { ai: 0.55, sym: 0.13, prop: 0.12, skin: 0.12, expr: 0.08 };
+
+async function analyze(canvas, result, session) {
+  // 多人脸取最大
   let faceIdx = 0, bestArea = -1;
   result.faceLandmarks.forEach((lms, i) => {
     let minX = 1, maxX = 0, minY = 1, maxY = 0;
@@ -149,234 +513,87 @@ function analyze(canvas, result) {
     const area = (maxX - minX) * (maxY - minY);
     if (area > bestArea) { bestArea = area; faceIdx = i; }
   });
-  const raw = result.faceLandmarks[faceIdx];
-  // 转为像素坐标
-  const P = raw.map((p) => ({ x: p.x * W, y: p.y * H, z: (p.z || 0) * W }));
-  const g = (k) => P[IDX[k]];
 
-  // 以双眼中心连线估计头部倾斜角（roll），旋转到水平坐标系
-  const eyeLc = mid(g("eyeL_out"), g("eyeL_in"));
-  const eyeRc = mid(g("eyeR_in"), g("eyeR_out"));
-  const roll = Math.atan2(eyeRc.y - eyeLc.y, eyeRc.x - eyeLc.x);
-  const c = mid(eyeLc, eyeRc);
-  const cos = Math.cos(-roll), sin = Math.sin(-roll);
-  const R = P.map((p) => {
-    const dx = p.x - c.x, dy = p.y - c.y;
-    return { x: c.x + dx * cos - dy * sin, y: c.y + dx * sin + dy * cos, z: p.z };
-  });
-  const r = (k) => R[IDX[k]];
+  const g = analyzeGeometry(canvas, result, faceIdx);
+  const skin = skinAnalysis(canvas, g.P);
+  const skinInfo = skinQuality(skin);
 
-  // 面部中线：取中轴关键点 x 的中位数
-  const axisKeys = ["foreheadTop", "browMid", "noseBridgeTop", "noseTip", "subnasale", "lipTop", "chin"];
-  const axisXs = axisKeys.map((k) => r(k).x).sort((a, b) => a - b);
-  const midX = axisXs[Math.floor(axisXs.length / 2)];
+  const t0 = performance.now();
+  const crop = alignedCrop(canvas, g.P, g.pose.roll);
+  const ai = await runBeautyModel(session, crop);
+  const aiMs = performance.now() - t0;
 
-  const faceW = Math.abs(r("cheekR").x - r("cheekL").x);
-  const faceH = Math.abs(r("chin").y - r("foreheadTop").y);
+  const aiScore = aiToScore(ai.raw);
+  const symScore = qToScore(g.symQ);
+  const propScore = qToScore(g.propQ);
+  const skinScore = qToScore(skinInfo.q);
+  const exprScore = qToScore(expressionQuality(g, skinInfo));
 
-  // ---------- 1. 面部对称度
-  const pairs = [
-    ["eyeL_out", "eyeR_out"], ["eyeL_in", "eyeR_in"], ["eyeL_top", "eyeR_top"], ["eyeL_bot", "eyeR_bot"],
-    ["browL_mid", "browR_mid"], ["browL_out", "browR_out"], ["browL_in", "browR_in"],
-    ["cheekL", "cheekR"], ["templeL", "templeR"], ["noseL", "noseR"],
-    ["mouthL", "mouthR"], ["jawL", "jawR"], ["jawL2", "jawR2"], ["jawL3", "jawR3"],
-  ];
-  if (R.length > 473) pairs.push(["irisL", "irisR"]);
-  let asymSum = 0;
-  for (const [a, b] of pairs) {
-    const dl = Math.abs(r(a).x - midX), dr = Math.abs(r(b).x - midX);
-    const horiz = Math.abs(dl - dr) / ((dl + dr) / 2 + 1e-6);
-    const vert = Math.abs(r(a).y - r(b).y) / (faceH + 1e-6);
-    asymSum += horiz * 0.6 + vert * 2.2;
-  }
-  const asym = asymSum / pairs.length;
-  const symQ = Math.exp(-asym / 0.16);
+  let overall = WEIGHTS.ai * aiScore + WEIGHTS.sym * symScore + WEIGHTS.prop * propScore + WEIGHTS.skin * skinScore + WEIGHTS.expr * exprScore;
+  const turned = Math.abs(g.pose.yaw) > 25 || Math.abs(g.pose.pitch) > 25;
+  overall = Math.round(clamp(overall, 60, 99));
 
-  // ---------- 2. 三庭比例（上庭：额顶→眉间；中庭：眉间→鼻底；下庭：鼻底→下巴）
-  const yTop = r("foreheadTop").y, yBrow = r("browMid").y, yNose = r("subnasale").y, yChin = r("chin").y;
-  const upper = Math.abs(yBrow - yTop), middle = Math.abs(yNose - yBrow), lower = Math.abs(yChin - yNose);
-  const thirdsSum = upper + middle + lower + 1e-6;
-  const thirds = [upper / thirdsSum, middle / thirdsSum, lower / thirdsSum];
-  // 网格模型的额顶点略低于发际线，按经验理想比例校准
-  const idealThirds = [0.205, 0.385, 0.41];
-  const thirdsDev = Math.sqrt(thirds.reduce((s, v, i) => s + Math.pow(v - idealThirds[i], 2), 0) / 3);
-  const thirdsQ = Math.exp(-thirdsDev / 0.065);
-
-  // ---------- 3. 五眼比例
-  const leftSide = r("cheekL").x < r("cheekR").x;
-  const outerL = leftSide ? r("cheekL") : r("cheekR");
-  const outerR = leftSide ? r("cheekR") : r("cheekL");
-  const eLo = leftSide ? r("eyeL_out") : r("eyeR_out");
-  const eLi = leftSide ? r("eyeL_in") : r("eyeR_in");
-  const eRi = leftSide ? r("eyeR_in") : r("eyeL_in");
-  const eRo = leftSide ? r("eyeR_out") : r("eyeL_out");
-  const seg = [
-    Math.abs(eLo.x - outerL.x),
-    Math.abs(eLi.x - eLo.x),
-    Math.abs(eRi.x - eLi.x),
-    Math.abs(eRo.x - eRi.x),
-    Math.abs(outerR.x - eRo.x),
-  ];
-  const eyeW = (seg[1] + seg[3]) / 2 + 1e-6;
-  const fifths = seg.map((s) => s / eyeW); // 以眼宽为 1
-  // 理想：外侧间距 ≈ 0.8~1 眼宽，两眼间距 ≈ 1 眼宽
-  const fifthsDev =
-    Math.abs(fifths[2] - 1.0) * 0.9 +
-    Math.abs(fifths[1] - fifths[3]) * 0.8 +
-    Math.abs((fifths[0] + fifths[4]) / 2 - 0.9) * 0.5 +
-    Math.abs(fifths[0] - fifths[4]) * 0.5;
-  const fifthsQ = Math.exp(-fifthsDev / 0.6);
-
-  // ---------- 5. 表情与气色
-  const bs = {};
-  const blends = result.faceBlendshapes && result.faceBlendshapes[faceIdx];
-  if (blends && blends.categories) for (const cat of blends.categories) bs[cat.categoryName] = cat.score;
-  const smile = ((bs.mouthSmileLeft || 0) + (bs.mouthSmileRight || 0)) / 2;
-  const blink = ((bs.eyeBlinkLeft || 0) + (bs.eyeBlinkRight || 0)) / 2;
-  const frown = ((bs.mouthFrownLeft || 0) + (bs.mouthFrownRight || 0)) / 2 + (bs.browDownLeft || 0) * 0.3 + (bs.browDownRight || 0) * 0.3;
-  const jawOpen = bs.jawOpen || 0;
-
-  // 像素亮度 / 清晰度（仅取面部区域）
-  const px = pixelStats(canvas, P);
-
-  // ---------- 4. 五官协调度
-  const eyeLRatio = dist(r("eyeL_out"), r("eyeL_in")) / (dist(r("eyeL_top"), r("eyeL_bot")) + 1e-6);
-  const eyeRRatio = dist(r("eyeR_out"), r("eyeR_in")) / (dist(r("eyeR_top"), r("eyeR_bot")) + 1e-6);
-  const eyeRatio = (eyeLRatio + eyeRRatio) / 2;
-  const mouthW = dist(r("mouthL"), r("mouthR"));
-  const mouthToFace = mouthW / (faceW + 1e-6);
-  const upperLip = dist(r("lipTop"), r("lipUpperIn"));
-  const lowerLip = dist(r("lipLowerIn"), r("lipBot"));
-  const lipRatio = lowerLip / (upperLip + 1e-6);
-  const jawW = dist(r("jawL"), r("jawR"));
-  const jawToFace = jawW / (faceW + 1e-6);
-  const faceRatio = faceH / (faceW + 1e-6); // 脸长宽比
-  const qEye = gauss(eyeRatio, 3.2, 1.0) * (1 - 0.35 * clamp(smile, 0, 1)) + 0.35 * clamp(smile, 0, 1);
-  const qMouth = gauss(mouthToFace, 0.43, 0.09) * (1 - 0.5 * clamp(smile, 0, 1)) + 0.5 * clamp(smile, 0, 1) * gauss(mouthToFace, 0.52, 0.1);
-  const qLip = gauss(Math.log(Math.max(lipRatio, 0.05)), Math.log(1.6), 0.5);
-  const qJaw = gauss(jawToFace, 0.78, 0.12);
-  const qFace = gauss(faceRatio, 1.38, 0.2);
-  const harmonyQ = qEye * 0.24 + qMouth * 0.22 + qLip * 0.16 + qJaw * 0.2 + qFace * 0.18;
-
-  const smileQ = clamp(smile / 0.55, 0, 1);
-  const openQ = clamp(1 - blink / 0.6, 0, 1);
-  const calmQ = clamp(1 - frown / 0.5, 0, 1);
-  const brightQ = gauss(px.brightness, 0.62, 0.2);
-  const contrastQ = clamp(px.contrast / 0.2, 0, 1);
-  const sharpQ = clamp(px.sharpness / 9, 0, 1);
-  const glowQ = brightQ * 0.4 + contrastQ * 0.25 + sharpQ * 0.35;
-  const exprQ = smileQ * 0.3 + openQ * 0.2 + calmQ * 0.1 + glowQ * 0.4;
-
-  // ---------- 头部偏转（yaw）：鼻尖相对两颊中点的偏移
-  const cheekMidX = (r("cheekL").x + r("cheekR").x) / 2;
-  const yaw = (r("noseTip").x - cheekMidX) / (faceW / 2 + 1e-6);
-  const faceFrac = faceW / W;
-
-  // ---------- 映射到友好的分数区间
-  const toScore = (q, base, span) => Math.round(clamp(base + span * clamp(q, 0, 1), 60, 99));
   const subs = [
-    { key: "sym", name: "面部对称度", en: "Symmetry", q: symQ, score: toScore(symQ, 76, 23) },
-    { key: "thirds", name: "三庭比例", en: "Vertical Thirds", q: thirdsQ, score: toScore(thirdsQ, 76, 23) },
-    { key: "fifths", name: "五眼比例", en: "Horizontal Fifths", q: fifthsQ, score: toScore(fifthsQ, 76, 23) },
-    { key: "harmony", name: "五官协调度", en: "Feature Harmony", q: harmonyQ, score: toScore(harmonyQ, 76, 23) },
-    { key: "expr", name: "表情与气色", en: "Expression & Glow", q: exprQ, score: toScore(exprQ, 76, 23) },
+    { key: "ai", name: "AI 综合审美", en: "SCUT-FBP5500 ResNet-18", score: aiScore, w: WEIGHTS.ai },
+    { key: "sym", name: "3D 面部对称", en: "Pose-normalized Symmetry", score: symScore, w: WEIGHTS.sym },
+    { key: "prop", name: "三庭五眼比例", en: "Facial Proportions", score: propScore, w: WEIGHTS.prop },
+    { key: "skin", name: "肤质与光感", en: "Skin & Lighting", score: skinScore, w: WEIGHTS.skin },
+    { key: "expr", name: "表情神态", en: "Expression", score: exprScore, w: WEIGHTS.expr },
   ];
-  const overallQ = symQ * 0.26 + thirdsQ * 0.18 + fifthsQ * 0.18 + harmonyQ * 0.22 + exprQ * 0.16;
-  const overall = Math.round(clamp(74 + 24 * overallQ, 65, 99));
 
-  const metrics = {
-    asym, thirds, fifths, eyeRatio, mouthToFace, lipRatio, jawToFace, faceRatio,
-    smile, blink, jawOpen, brightness: px.brightness, sharpness: px.sharpness, yaw, faceFrac,
-    harmonyParts: { qEye, qMouth, qLip, qJaw, qFace }, glowQ, roll,
-  };
   return {
-    overall, subs, metrics, faceIdx, faceCount: result.faceLandmarks.length,
-    rotated: R, roll, center: c, midX, landmarksPx: P,
+    overall, subs, ai, aiScore, crop, aiMs, turned,
+    faceIdx, faceCount: result.faceLandmarks.length,
+    metrics: {
+      pose: g.pose, asym: g.asym, thirds: g.thirds, fifths: g.fifths, skin,
+      smile: g.smile, blink: g.blink, eyeRatio: g.eyeRatio, jawToFace: g.jawToFace,
+      percentile: percentileText(ai.raw),
+    },
+    landmarksPx: g.P, roll2d: g.pose.roll,
   };
-}
-
-function pixelStats(canvas, P) {
-  const W = canvas.width, H = canvas.height;
-  let minX = W, maxX = 0, minY = H, maxY = 0;
-  for (const p of P) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
-  minX = Math.floor(clamp(minX, 0, W - 1)); maxX = Math.ceil(clamp(maxX, 1, W));
-  minY = Math.floor(clamp(minY, 0, H - 1)); maxY = Math.ceil(clamp(maxY, 1, H));
-  const w = Math.max(2, maxX - minX), h = Math.max(2, maxY - minY);
-  let data;
-  try {
-    data = canvas.getContext("2d", { willReadFrequently: true }).getImageData(minX, minY, w, h).data;
-  } catch (e) {
-    return { brightness: 0.6, contrast: 0.2, sharpness: 9 };
-  }
-  const lum = new Float32Array(w * h);
-  let sum = 0;
-  for (let i = 0, j = 0; i < data.length; i += 4, j++) {
-    const l = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
-    lum[j] = l; sum += l;
-  }
-  const mean = sum / lum.length;
-  let varSum = 0;
-  for (let j = 0; j < lum.length; j++) varSum += (lum[j] - mean) * (lum[j] - mean);
-  const contrast = Math.sqrt(varSum / lum.length);
-  // 拉普拉斯方差作为清晰度
-  let lapSum = 0, lapSq = 0, n = 0;
-  const step = Math.max(1, Math.floor(Math.min(w, h) / 220));
-  for (let y = step; y < h - step; y += step) {
-    for (let x = step; x < w - step; x += step) {
-      const i = y * w + x;
-      const lap = 4 * lum[i] - lum[i - step] - lum[i + step] - lum[i - step * w] - lum[i + step * w];
-      lapSum += lap; lapSq += lap * lap; n++;
-    }
-  }
-  const lapMean = n ? lapSum / n : 0;
-  const lapVar = n ? lapSq / n - lapMean * lapMean : 0;
-  return { brightness: mean, contrast, sharpness: Math.sqrt(Math.max(lapVar, 0)) * 255 };
 }
 
 // ---------------------------------------------------------------- 文案
 function level(score) {
-  if (score >= 93) return "非常出色";
-  if (score >= 88) return "很棒";
-  if (score >= 82) return "不错";
+  if (score >= 92) return "非常出色";
+  if (score >= 85) return "很棒";
+  if (score >= 77) return "不错";
   return "自然耐看";
 }
 
 function subDescription(sub, m) {
-  const pct = (v) => (v * 100).toFixed(0);
   switch (sub.key) {
+    case "ai":
+      return "由在 SCUT-FBP5500（5500 张人脸、60 人评分）上训练的 ResNet-18 颜值回归模型给出，模型原始输出 " + m.aiRaw.toFixed(2) + " / 5，约相当于测试集中前 " + Math.max(1, 100 - m.percentile) + "% 的水平。";
     case "sym": {
-      const a = pct(m.asym);
-      if (sub.score >= 92) return "左右眼、眉、嘴角与下颌到中线的距离高度一致，对称感很强（偏差约 " + a + "%）。";
-      if (sub.score >= 85) return "左右五官基本对称，只有细微差异，反而显得自然生动（偏差约 " + a + "%）。";
-      return "左右略有差异，可能受拍摄角度、表情或发型影响，换个正面角度会更对称（偏差约 " + a + "%）。";
+      const a = (m.asym * 100).toFixed(1);
+      if (sub.score >= 90) return "姿态校正后，左右眼、眉、嘴角与下颌的 3D 位置高度对称（偏差约 " + a + "%）。";
+      if (sub.score >= 80) return "姿态校正后左右面部基本对称，细微差异让表情更生动（偏差约 " + a + "%）。";
+      return "左右面部有一些自然差异，也可能受表情或遮挡影响（偏差约 " + a + "%）。";
     }
-    case "thirds": {
+    case "prop": {
       const t = m.thirds.map((v) => v.toFixed(2)).join(" : ");
-      if (sub.score >= 90) return "上庭、中庭、下庭比例协调，纵向分割匀称（实测 " + t + "）。";
-      if (sub.score >= 83) return "三庭比例接近均衡，整体纵向比例舒服（实测 " + t + "）。";
-      return "三庭比例略有侧重，额头或刘海、下巴角度会影响测量（实测 " + t + "）。";
+      const f = m.fifths[2].toFixed(2);
+      if (sub.score >= 88) return "三庭（" + t + "）与五眼比例协调，两眼间距约为眼宽的 " + f + " 倍。";
+      if (sub.score >= 78) return "三庭（" + t + "）与五眼比例整体均衡，两眼间距约为眼宽的 " + f + " 倍。";
+      return "三庭（" + t + "）、两眼间距约为眼宽的 " + f + " 倍，比例有个人特色；刘海或角度也会影响测量。";
     }
-    case "fifths": {
-      const f = "两眼间距约为眼宽的 " + m.fifths[2].toFixed(2) + " 倍";
-      if (sub.score >= 90) return "眼宽、眼距与两侧留白比例均衡，横向分布和谐，" + f + "。";
-      if (sub.score >= 83) return "五眼比例整体协调，" + f + "，横向观感自然。";
-      return "横向比例有些个人特色，" + f + "，侧脸角度也会影响结果。";
-    }
-    case "harmony": {
-      const e = m.eyeRatio.toFixed(1);
-      if (sub.score >= 90) return "眼型长宽比（约 " + e + "）、唇形比例与下颌轮廓彼此呼应，五官搭配精致。";
-      if (sub.score >= 83) return "眼型（长宽比约 " + e + "）、唇形与脸型轮廓搭配协调，整体和谐。";
-      return "五官各有特点，组合出独特的个人风格（眼型长宽比约 " + e + "）。";
+    case "skin": {
+      if (!m.skin) return "皮肤区域像素不足，按默认值估计。";
+      const parts = [];
+      parts.push(m.skin.evenness < 0.14 ? "脸颊与额头肤色均匀" : "肤色略有不均");
+      parts.push(m.skin.texture < 2.6 ? "皮肤纹理细腻" : "皮肤纹理较明显");
+      if (m.skin.sideDiff > 0.18) parts.push("左右脸光线不太均匀");
+      else if (m.skin.brightness > 0.45 && m.skin.brightness < 0.85) parts.push("光线柔和");
+      else if (m.skin.brightness <= 0.45) parts.push("光线偏暗");
+      return "仅分析脸颊与额头皮肤区域：" + parts.join("，") + "。";
     }
     case "expr": {
       const parts = [];
       if (m.smile > 0.35) parts.push("笑容明亮有感染力");
       else if (m.smile > 0.12) parts.push("嘴角带着淡淡笑意");
       else parts.push("表情自然放松");
-      if (m.blink < 0.3) parts.push("眼神有神");
-      if (m.brightness > 0.5 && m.brightness < 0.82) parts.push("光线均匀");
-      else if (m.brightness <= 0.5) parts.push("照片偏暗，光线再亮一点会更好");
-      if (m.sharpness < 5) parts.push("照片略模糊");
+      parts.push(m.blink < 0.3 ? "眼神有神" : "眼睛略微眯起");
       return parts.join("，") + "。";
     }
   }
@@ -386,13 +603,13 @@ function subDescription(sub, m) {
 function badgeFor(res) {
   const sorted = [...res.subs].sort((a, b) => b.score - a.score);
   const top = sorted[0].key;
-  const m = res.metrics;
-  if (m.smile > 0.4) return "阳光亲和 ☀️";
-  if (res.overall >= 95) return "氛围感天花板 ✨";
-  if (top === "sym" || top === "harmony") return res.overall >= 88 ? "精致骨相 💎" : "立体耐看 🌿";
-  if (top === "expr") return "清透有神 💧";
-  if (top === "thirds" || top === "fifths") return "比例优越 📐";
-  return "清透耐看 🌸";
+  if (res.metrics.smile > 0.4) return "阳光亲和 ☀️";
+  if (res.overall >= 92) return "氛围感天花板 ✨";
+  if (top === "skin") return "清透好肤质 💧";
+  if (top === "sym") return "精致骨相 💎";
+  if (top === "prop") return "比例优越 📐";
+  if (res.overall >= 80) return "清透耐看 🌸";
+  return "气质独特 🌿";
 }
 
 function commentary(res) {
@@ -400,27 +617,19 @@ function commentary(res) {
   const [t1, t2] = sorted;
   const m = res.metrics;
   const praise = {
-    sym: "左右面部对称度出色，五官分布平衡",
-    thirds: "三庭比例匀称，纵向分割恰到好处",
-    fifths: "五眼比例协调，横向布局舒服",
-    harmony: "眼、唇与下颌轮廓搭配精致，五官协调度高",
-    expr: "神态自然、气色清透",
-  };
-  const second = {
-    sym: "对称感",
-    thirds: "三庭比例",
-    fifths: "五眼比例",
-    harmony: "五官协调度",
-    expr: "表情与气色",
+    ai: "神经网络对整体面部美感的评价很高",
+    sym: "3D 面部对称度出色，五官分布平衡",
+    prop: "三庭五眼比例匀称协调",
+    skin: "肤质细腻、光感清透",
+    expr: "神态自然，表情很有感染力",
   };
   let s = "你最突出的是" + t1.name + "（" + t1.score + " 分）：" + praise[t1.key] + "；";
-  s += second[t2.key] + "同样" + level(t2.score) + "（" + t2.score + " 分）。";
-  if (m.smile > 0.4) s += "灿烂的笑容让整张脸更有亲和力和感染力，很加分！";
+  s += t2.name + "同样" + level(t2.score) + "（" + t2.score + " 分）。";
+  if (m.smile > 0.4) s += "灿烂的笑容让整张脸更有亲和力，很加分！";
   else if (m.smile > 0.12) s += "嘴角微微上扬，多了一份温柔的氛围感。";
-  else if (m.blink < 0.3) s += "平静的神情显得从容耐看，试试微笑会更有感染力哦。";
-  else s += "整体气质自然，放松下来会更上镜。";
-  if (res.overall >= 93) s += " 综合来看，这是一张很有高级感的照片。";
-  else if (res.overall >= 86) s += " 综合来看，整体形象清爽耐看，很有辨识度。";
+  else s += "平静的神情显得从容耐看，试试微笑会更出彩哦。";
+  if (res.overall >= 90) s += " 综合来看，这是一张很有高级感的照片。";
+  else if (res.overall >= 80) s += " 综合来看，整体形象清爽耐看，很有辨识度。";
   else s += " 综合来看，你有自己独特的气质，自信就是最好的滤镜。";
   return s;
 }
@@ -428,21 +637,13 @@ function commentary(res) {
 // ---------------------------------------------------------------- 绘制
 let showLandmarks = false;
 let lastAnalysis = null;
-let lastCanvas = null;
 
 function drawPhoto(canvas) {
   const pc = els.photoCanvas;
   pc.width = canvas.width; pc.height = canvas.height;
   pc.getContext("2d").drawImage(canvas, 0, 0);
-  const oc = els.overlayCanvas;
-  oc.width = canvas.width; oc.height = canvas.height;
-}
-
-// 将“旋转校正坐标系”中的点转回原图像素坐标
-function unrotate(pt, center, roll) {
-  const cos = Math.cos(roll), sin = Math.sin(roll);
-  const dx = pt.x - center.x, dy = pt.y - center.y;
-  return { x: center.x + dx * cos - dy * sin, y: center.y + dx * sin + dy * cos };
+  els.overlayCanvas.width = canvas.width;
+  els.overlayCanvas.height = canvas.height;
 }
 
 function drawOverlay() {
@@ -450,81 +651,69 @@ function drawOverlay() {
   const ctx = oc.getContext("2d");
   ctx.clearRect(0, 0, oc.width, oc.height);
   if (!showLandmarks || !lastAnalysis) return;
-  const a = lastAnalysis;
-  const P = a.landmarksPx;
+  const P = lastAnalysis.landmarksPx;
   const unit = Math.max(oc.width, oc.height) / 600;
-
-  // 关键点
   ctx.fillStyle = "rgba(34, 211, 238, 0.85)";
   const rad = Math.max(1, 1.3 * unit);
-  for (const p of P) {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // 面部轮廓描边
+  for (const p of P) { ctx.beginPath(); ctx.arc(p.x, p.y, rad, 0, Math.PI * 2); ctx.fill(); }
   if (mpModule && mpModule.FaceLandmarker && mpModule.DrawingUtils) {
     try {
       const du = new mpModule.DrawingUtils(ctx);
       const norm = P.map((p) => ({ x: p.x / oc.width, y: p.y / oc.height, z: 0 }));
-      du.drawConnectors(norm, mpModule.FaceLandmarker.FACE_LANDMARKS_FACE_OVAL, { color: "rgba(255,255,255,0.75)", lineWidth: 1.6 * unit });
-      du.drawConnectors(norm, mpModule.FaceLandmarker.FACE_LANDMARKS_LIPS, { color: "rgba(251,113,133,0.9)", lineWidth: 1.4 * unit });
-      du.drawConnectors(norm, mpModule.FaceLandmarker.FACE_LANDMARKS_LEFT_EYE, { color: "rgba(255,255,255,0.9)", lineWidth: 1.4 * unit });
-      du.drawConnectors(norm, mpModule.FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE, { color: "rgba(255,255,255,0.9)", lineWidth: 1.4 * unit });
-    } catch (e) { /* 轮廓绘制失败不影响结果 */ }
+      const FL = mpModule.FaceLandmarker;
+      du.drawConnectors(norm, FL.FACE_LANDMARKS_FACE_OVAL, { color: "rgba(255,255,255,0.75)", lineWidth: 1.6 * unit });
+      du.drawConnectors(norm, FL.FACE_LANDMARKS_LIPS, { color: "rgba(251,113,133,0.9)", lineWidth: 1.4 * unit });
+    } catch (e) { /* 忽略 */ }
   }
-
-  const R = a.rotated;
-  const top = R[IDX.foreheadTop], chin = R[IDX.chin];
-  const ext = (chin.y - top.y) * 0.12;
-  const yA = top.y - ext, yB = chin.y + ext;
-  const lineW = Math.max(1.5, 2.2 * unit);
-
-  // 对称中线
+  // 皮肤分析区域
+  ctx.save();
+  ctx.strokeStyle = "rgba(52, 211, 153, 0.9)";
+  ctx.lineWidth = Math.max(1.2, 1.6 * unit);
+  ctx.setLineDash([5 * unit, 4 * unit]);
+  for (const ids of Object.values(SKIN_REGIONS)) {
+    ctx.beginPath();
+    ids.forEach((id, i) => { const p = P[id]; if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+    ctx.closePath();
+    ctx.stroke();
+  }
+  ctx.restore();
+  // 对称中线：连接额头与下巴的中轴点
   ctx.save();
   ctx.strokeStyle = "rgba(244, 114, 182, 0.95)";
-  ctx.lineWidth = lineW;
+  ctx.lineWidth = Math.max(1.5, 2.2 * unit);
   ctx.setLineDash([8 * unit, 6 * unit]);
-  const m1 = unrotate({ x: a.midX, y: yA }, a.center, a.roll);
-  const m2 = unrotate({ x: a.midX, y: yB }, a.center, a.roll);
-  ctx.beginPath(); ctx.moveTo(m1.x, m1.y); ctx.lineTo(m2.x, m2.y); ctx.stroke();
-
-  // 三庭横线
-  const faceL = Math.min(R[IDX.cheekL].x, R[IDX.cheekR].x), faceR = Math.max(R[IDX.cheekL].x, R[IDX.cheekR].x);
-  const pad = (faceR - faceL) * 0.14;
+  const top = P[IDX.foreheadTop], chin = P[IDX.chin];
+  const dx = chin.x - top.x, dy = chin.y - top.y;
+  ctx.beginPath();
+  ctx.moveTo(top.x - dx * 0.12, top.y - dy * 0.12);
+  ctx.lineTo(chin.x + dx * 0.08, chin.y + dy * 0.08);
+  ctx.stroke();
+  // 三庭线：经过眉间、鼻底，垂直于中轴
+  const len = Math.hypot(dx, dy) || 1;
+  const px = -dy / len, py = dx / len;
+  const half = dist2(P[IDX.cheekL], P[IDX.cheekR]) * 0.62;
   ctx.strokeStyle = "rgba(251, 191, 36, 0.95)";
-  for (const y of [top.y, R[IDX.browMid].y, R[IDX.subnasale].y, chin.y]) {
-    const p1 = unrotate({ x: faceL - pad, y }, a.center, a.roll);
-    const p2 = unrotate({ x: faceR + pad, y }, a.center, a.roll);
-    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
-  }
-
-  // 五眼竖线
-  ctx.strokeStyle = "rgba(52, 211, 153, 0.95)";
-  const eyeTopY = Math.min(R[IDX.eyeL_top].y, R[IDX.eyeR_top].y) - (faceR - faceL) * 0.12;
-  const eyeBotY = Math.max(R[IDX.eyeL_bot].y, R[IDX.eyeR_bot].y) + (faceR - faceL) * 0.12;
-  const xs = [R[IDX.cheekL].x, R[IDX.cheekR].x, R[IDX.eyeL_out].x, R[IDX.eyeL_in].x, R[IDX.eyeR_in].x, R[IDX.eyeR_out].x];
-  for (const x of xs) {
-    const p1 = unrotate({ x, y: eyeTopY }, a.center, a.roll);
-    const p2 = unrotate({ x, y: eyeBotY }, a.center, a.roll);
-    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+  for (const id of [IDX.foreheadTop, IDX.browMid, IDX.subnasale, IDX.chin]) {
+    const p = P[id];
+    ctx.beginPath();
+    ctx.moveTo(p.x - px * half, p.y - py * half);
+    ctx.lineTo(p.x + px * half, p.y + py * half);
+    ctx.stroke();
   }
   ctx.restore();
 }
 
-// ---------------------------------------------------------------- 界面切换
+// ---------------------------------------------------------------- 界面
 function show(section) {
   for (const s of [els.home, els.loading, els.error, els.result]) s.classList.add("hidden");
   section.classList.remove("hidden");
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
-
 function showError(title, text) {
   els.errorTitle.textContent = title;
   els.errorText.textContent = text;
   show(els.error);
 }
-
 function animateNumber(el, target, duration) {
   const start = performance.now();
   const tick = (now) => {
@@ -536,9 +725,8 @@ function animateNumber(el, target, duration) {
   requestAnimationFrame(tick);
 }
 
-function renderResult(canvas, analysis) {
-  lastCanvas = canvas;
-  lastAnalysis = analysis;
+function renderResult(canvas, a) {
+  lastAnalysis = a;
   showLandmarks = false;
   els.btnToggle.setAttribute("aria-pressed", "false");
   els.toggleText.textContent = "显示人脸关键点";
@@ -546,39 +734,43 @@ function renderResult(canvas, analysis) {
   drawPhoto(canvas);
   drawOverlay();
 
-  // 分数环
   const C = 2 * Math.PI * 86;
   els.ringFg.style.strokeDasharray = String(C);
   els.ringFg.style.strokeDashoffset = String(C);
   els.scoreNum.textContent = "0";
-  requestAnimationFrame(() => {
-    setTimeout(() => {
-      els.ringFg.style.strokeDashoffset = String(C * (1 - analysis.overall / 100));
-    }, 60);
-  });
-  animateNumber(els.scoreNum, analysis.overall, 1200);
+  setTimeout(() => { els.ringFg.style.strokeDashoffset = String(C * (1 - a.overall / 100)); }, 60);
+  animateNumber(els.scoreNum, a.overall, 1200);
 
-  els.badge.textContent = badgeFor(analysis);
-  els.comment.textContent = commentary(analysis);
+  els.badge.textContent = badgeFor(a);
+  els.comment.textContent = commentary(a);
 
   const notes = [];
-  if (Math.abs(analysis.metrics.yaw) > 0.22) notes.push("照片有些侧脸，正对镜头拍摄能让对称度和比例测量更准确。");
-  if (analysis.metrics.faceFrac < 0.18) notes.push("人脸在画面中偏小，靠近一点拍会更准确。");
-  if (analysis.faceCount > 1) notes.push("检测到 " + analysis.faceCount + " 张人脸，已为画面中最大的一张评分。");
+  const pose = a.metrics.pose;
+  if (a.turned) notes.push("⚠️ 检测到头部偏转较大（左右 " + Math.abs(pose.yaw).toFixed(0) + "°，上下 " + Math.abs(pose.pitch).toFixed(0) + "°），分数可能不准确，建议正对镜头重新拍摄。");
+  else if (Math.abs(pose.yaw) > 15) notes.push("头部略有侧转（约 " + Math.abs(pose.yaw).toFixed(0) + "°），已通过 3D 姿态校正，正对镜头会更准确。");
+  if (a.faceCount > 1) notes.push("检测到 " + a.faceCount + " 张人脸，已为画面中最大的一张评分。");
+  els.poseNote.classList.toggle("warn", a.turned);
   if (notes.length) { els.poseNote.textContent = notes.join(" "); els.poseNote.classList.remove("hidden"); }
   else els.poseNote.classList.add("hidden");
 
+  // AI 裁剪预览
+  const cc = els.cropCanvas;
+  cc.getContext("2d").drawImage(a.crop, 0, 0);
+  els.aiRaw.textContent = "AI 模型原始评分：" + a.ai.raw.toFixed(2) + " / 5 → " + a.aiScore + " 分";
+
   els.subs.innerHTML = "";
   const bars = [];
-  for (const sub of analysis.subs) {
+  const m = { ...a.metrics, aiRaw: a.ai.raw };
+  for (const sub of a.subs) {
     const div = document.createElement("div");
     div.className = "sub";
     div.innerHTML =
-      '<div class="sub-head"><span class="sub-name">' + sub.name + "<small>" + sub.en + "</small></span>" +
+      '<div class="sub-head"><span class="sub-name">' + sub.name + "<small>" + sub.en + '</small><span class="sub-weight">权重 ' + Math.round(sub.w * 100) + "%</span></span>" +
       '<span class="sub-val">' + sub.score + "</span></div>" +
       '<div class="bar"><span></span></div>' +
-      '<p class="sub-desc"></p>';
-    div.querySelector(".sub-desc").textContent = subDescription(sub, analysis.metrics);
+      '<p class="sub-desc"></p>' +
+      '<p class="contrib">对综合分贡献约 ' + (sub.score * sub.w).toFixed(1) + " 分</p>";
+    div.querySelector(".sub-desc").textContent = subDescription(sub, m);
     els.subs.appendChild(div);
     bars.push([div.querySelector(".bar span"), sub.score]);
   }
@@ -591,6 +783,7 @@ let busy = false;
 async function handleFile(file) {
   if (!file || busy) return;
   busy = true;
+  const tStart = performance.now();
   show(els.loading);
   els.loadingText.textContent = "正在读取照片…";
   let canvas;
@@ -605,10 +798,9 @@ async function handleFile(file) {
   lp.width = canvas.width; lp.height = canvas.height;
   lp.getContext("2d").drawImage(canvas, 0, 0);
 
-  let lm;
+  let lm, session;
   try {
-    if (!landmarkerPromise) els.loadingText.textContent = "首次使用，正在加载 AI 模型…";
-    lm = await getLandmarker();
+    ({ lm, session } = await loadAllModels((t) => { els.loadingText.textContent = t; }));
   } catch (e) {
     console.error(e);
     busy = false;
@@ -616,19 +808,20 @@ async function handleFile(file) {
     return;
   }
 
-  els.loadingText.textContent = "正在分析 478 个人脸关键点…";
-  await new Promise((r) => setTimeout(r, 30));
+  els.loadingText.textContent = "正在定位 478 个人脸关键点…";
+  await new Promise((r) => setTimeout(r, 20));
   let result;
+  const tDet = performance.now();
   try {
     result = lm.detect(canvas);
   } catch (e) {
-    console.warn("GPU 推理失败，尝试重建 CPU 模型", e);
+    console.warn("检测失败，尝试 CPU 模型", e);
     try {
       const { FaceLandmarker, FilesetResolver } = mpModule;
       const fileset = await FilesetResolver.forVisionTasks(MP_WASM);
       lm = await FaceLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: MP_MODEL, delegate: "CPU" },
-        runningMode: "IMAGE", numFaces: 3, outputFaceBlendshapes: true,
+        runningMode: "IMAGE", numFaces: 3, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
       });
       landmarkerPromise = Promise.resolve(lm);
       result = lm.detect(canvas);
@@ -639,19 +832,24 @@ async function handleFile(file) {
       return;
     }
   }
-  busy = false;
+  const detMs = performance.now() - tDet;
   if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) {
+    busy = false;
     showError("没有检测到人脸", "请换一张更清晰的正面照片：光线充足、面部完整、不要遮挡眼睛和嘴巴，再试一次吧～");
     return;
   }
   try {
-    const analysis = analyze(canvas, result);
-    window.__lastAnalysis = analysis; // 便于调试
-    renderResult(canvas, analysis);
+    els.loadingText.textContent = "正在运行颜值神经网络并分析肤质…";
+    await new Promise((r) => setTimeout(r, 20));
+    const a = await analyze(canvas, result, session);
+    a.timing = { detectMs: Math.round(detMs), aiMs: Math.round(a.aiMs), totalMs: Math.round(performance.now() - tStart) };
+    window.__lastAnalysis = a;
+    renderResult(canvas, a);
   } catch (e) {
     console.error(e);
-    showError("分析失败", "这张照片的人脸关键点不太完整，请换一张清晰的正面照片再试试～");
+    showError("分析失败", "这张照片暂时无法完成分析，请换一张清晰的正面照片再试试～");
   }
+  busy = false;
 }
 
 function bindInput(input) {
@@ -681,5 +879,4 @@ els.btnAgain.addEventListener("click", () => {
   show(els.home);
 });
 
-// 暴露给自动化测试
-window.__faceScore = { handleFile, analyze };
+window.__faceScore = { handleFile, analyze, modelsReady: () => modelsReady };

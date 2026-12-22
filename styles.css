@@ -122,3 +122,22 @@ h3{font-size:17px;margin:0 0 14px}
 .disclaimer{text-align:center;margin-top:6px}
 .disclaimer p{margin:4px 0;font-size:12.5px;color:#7c7389;line-height:1.6}
 .disclaimer .muted{color:#a79fb0}
+
+/* v2 */
+.fun-disclaimer{
+  margin:16px 0 0;padding:12px 14px;border-radius:16px;text-align:left;
+  background:linear-gradient(135deg,#fff7ed,#fff0f6);border:1px solid #fbd5c5;
+  color:#7c4a2d;font-size:13px;line-height:1.6;
+}
+.fun-disclaimer strong{display:block;font-size:14px;margin-bottom:2px;color:#c2410c}
+.fun-disclaimer p{margin:2px 0}
+.result-disclaimer{margin:0 0 16px;box-shadow:var(--shadow)}
+.sub-weight{font-size:11.5px;color:#a79fb0;margin-left:6px;font-weight:400}
+.contrib{margin-top:4px;font-size:12px;color:#8a8199}
+.crop-card h3{margin-bottom:12px}
+.crop-row{display:flex;gap:14px;align-items:center}
+#cropCanvas{width:112px;height:112px;border-radius:16px;flex:none;background:#f4eef0;box-shadow:0 4px 12px rgba(43,37,64,.08)}
+.crop-info{flex:1}
+.ai-raw{margin:0 0 6px;font-size:14px;font-weight:600;color:#4a4360;line-height:1.5}
+.muted-small{margin:0;font-size:12px;color:#8a8199;line-height:1.55}
+.pose-note.warn{color:#b91c1c;background:#fef2f2}
