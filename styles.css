@@ -166,3 +166,39 @@ h3{font-size:17px;margin:0 0 14px}
 }
 .age-note{margin:8px 0 0;font-size:12px;color:#8a8199;line-height:1.55}
 .age-card.unavailable .age-num{opacity:.6}
+
+/* v4 多人合照 */
+.photo-hint{margin:10px 0 0;font-size:12.5px;color:var(--muted);text-align:center;line-height:1.5}
+#overlayCanvas{cursor:pointer}
+.group-card{padding:18px 14px}
+.group-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.group-head h3{margin:0}
+.group-sub{font-size:12px;color:var(--muted)}
+.people-list{display:flex;flex-direction:column;gap:10px}
+.person-row{
+  appearance:none;font-family:inherit;width:100%;text-align:left;cursor:pointer;
+  display:flex;align-items:center;gap:10px;padding:10px 10px;
+  border-radius:18px;border:2px solid #f1eaf0;background:#fff;
+  transition:border-color .15s ease, background .15s ease, transform .1s ease;
+}
+.person-row:active{transform:scale(.985)}
+.person-row.active{border-color:var(--pc);background:linear-gradient(135deg,#fafaff,#fff7fb);box-shadow:0 4px 14px rgba(99,102,241,.12)}
+.person-num{
+  flex:none;min-width:34px;height:28px;padding:0 6px;border-radius:99px;
+  display:flex;align-items:center;justify-content:center;
+  color:#fff;font-weight:800;font-size:14px;background:var(--pc);
+}
+.person-thumb{flex:none;width:52px;height:52px;border-radius:50%;object-fit:cover;border:2.5px solid var(--pc);background:#f4eef0}
+.person-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.person-stats{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.person-score{font-size:20px;font-weight:800;color:var(--ink);font-variant-numeric:tabular-nums}
+.person-age{font-size:14px;font-weight:600;color:#4a4360;font-variant-numeric:tabular-nums}
+.person-tag{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.person-arrow{flex:none;font-size:24px;color:#c4bccb;line-height:1}
+.person-row.active .person-arrow{color:var(--pc)}
+.detail-header{display:flex;align-items:center;gap:10px;margin:4px 4px 12px;scroll-margin-top:12px}
+.detail-badge{
+  flex:none;min-width:38px;height:30px;padding:0 8px;border-radius:99px;background:var(--indigo);
+  color:#fff;font-weight:800;font-size:15px;display:flex;align-items:center;justify-content:center;
+}
+.detail-title{font-size:18px;margin:0}

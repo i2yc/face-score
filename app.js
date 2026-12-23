@@ -2,6 +2,7 @@
 // 1) Google MediaPipe Face Landmarker：478 个 3D 关键点 + 头部姿态矩阵 + blendshapes
 // 2) SCUT-FBP5500 ResNet-18 颜值回归模型（FP16 ONNX，托管在本站 models/），通过 onnxruntime-web 在浏览器中推理
 // 3) MiVOLO v2 年龄估计模型（4-bit 权重 + FP16，ONNX，托管在本站 models/），同样通过 onnxruntime-web 本地推理
+// v4：支持多人合照（最多 6 张人脸），每张脸独立评分、预测年龄并给出详细分析
 
 const MP_VERSION = "1.5.0";
 const MP_ESM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERSION + "/vision_bundle.mjs";
@@ -13,6 +14,8 @@ const ORT_DIST = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION +
 const BEAUTY_MODEL = "models/scut_resnet18_beauty_fp16.onnx";
 const AGE_MODEL = "models/mivolo_v2_age_q4f16.onnx";
 const MAX_SIDE = 1024;
+const MAX_FACES = 6;
+const FACE_COLORS = ["#6366f1", "#ec4899", "#0ea5e9", "#f59e0b", "#10b981", "#8b5cf6"];
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -29,6 +32,9 @@ const els = {
   poseNote: $("poseNote"), subs: $("subs"), btnAgain: $("btnAgain"),
   cropCanvas: $("cropCanvas"), aiRaw: $("aiRaw"),
   ageCard: $("ageCard"), ageNum: $("ageNum"), ageRange: $("ageRange"), ageTag: $("ageTag"),
+  groupSummary: $("groupSummary"), groupCount: $("groupCount"), peopleList: $("peopleList"),
+  detailHeader: $("detailHeader"), detailBadge: $("detailBadge"), detailTitle: $("detailTitle"),
+  photoHint: $("photoHint"),
 };
 
 // ---------------------------------------------------------------- 模型加载
@@ -51,10 +57,10 @@ async function createLandmarker() {
   const opts = (delegate) => ({
     baseOptions: { modelAssetPath: MP_MODEL, delegate },
     runningMode: "IMAGE",
-    numFaces: 3,
+    numFaces: MAX_FACES,
     outputFaceBlendshapes: true,
     outputFacialTransformationMatrixes: true,
-    minFaceDetectionConfidence: 0.5,
+    minFaceDetectionConfidence: 0.35,
   });
   try {
     return await FaceLandmarker.createFromOptions(fileset, opts("GPU"));
@@ -608,15 +614,47 @@ function smileCurve(smile) {
 
 const WEIGHTS = { ai: 0.55, sym: 0.13, prop: 0.12, skin: 0.12, expr: 0.08 };
 
-async function analyze(canvas, result, session, ageSession) {
-  // 多人脸取最大
-  let faceIdx = 0, bestArea = -1;
-  result.faceLandmarks.forEach((lms, i) => {
-    let minX = 1, maxX = 0, minY = 1, maxY = 0;
-    for (const p of lms) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
-    const area = (maxX - minX) * (maxY - minY);
-    if (area > bestArea) { bestArea = area; faceIdx = i; }
-  });
+function faceBoxNorm(lms) {
+  let minX = 1, maxX = 0, minY = 1, maxY = 0;
+  for (const p of lms) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
+  return { minX, maxX, minY, maxY, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, area: (maxX - minX) * (maxY - minY) };
+}
+
+// 返回按从左到右（人脸中心 X）排序的人脸索引
+function facesLeftToRight(result) {
+  return result.faceLandmarks
+    .map((lms, i) => ({ i, box: faceBoxNorm(lms) }))
+    .sort((a, b) => a.box.cx - b.box.cx)
+    .map((o) => o.i);
+}
+
+// 人脸缩略图（用于多人列表）
+function makeThumb(canvas, P, size) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of P) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
+  const fw = maxX - minX, fh = maxY - minY;
+  const side = Math.max(fw, fh) * 1.45;
+  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2 - fh * 0.05;
+  const c = document.createElement("canvas");
+  c.width = size; c.height = size;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#f1ecef";
+  ctx.fillRect(0, 0, size, size);
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(canvas, cx - side / 2, cy - side / 2, side, side, 0, 0, size, size);
+  return c;
+}
+
+async function analyze(canvas, result, session, ageSession, faceIdx) {
+  if (faceIdx == null) {
+    // 未指定时取最大的一张脸
+    faceIdx = 0;
+    let bestArea = -1;
+    result.faceLandmarks.forEach((lms, i) => {
+      const area = faceBoxNorm(lms).area;
+      if (area > bestArea) { bestArea = area; faceIdx = i; }
+    });
+  }
 
   const g = analyzeGeometry(canvas, result, faceIdx);
   const skin = skinAnalysis(canvas, g.P);
@@ -660,6 +698,7 @@ async function analyze(canvas, result, session, ageSession) {
   return {
     overall, subs, ai, aiScore, crop, aiMs, age, ageMs, turned,
     faceIdx, faceCount: result.faceLandmarks.length,
+    box: faceBoxNorm(result.faceLandmarks[faceIdx]),
     metrics: {
       pose: g.pose, asym: g.asym, thirds: g.thirds, fifths: g.fifths, skin,
       smile: g.smile, blink: g.blink, eyeRatio: g.eyeRatio, jawToFace: g.jawToFace,
@@ -762,10 +801,91 @@ function drawPhoto(canvas) {
   els.overlayCanvas.height = canvas.height;
 }
 
+// 多人合照：给每张脸画彩色框 + 标签（#1 · 86分 · 24岁）
+function drawFaceBoxes(ctx, oc) {
+  const unit = Math.max(oc.width, oc.height) / 600;
+  const fs = Math.max(13, Math.round(Math.min(oc.width, oc.height) / 22));
+  const font = "700 " + fs + "px -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif";
+  // 1) 计算每个人脸框与标签位置
+  const items = groupPeople.map((a, k) => {
+    const b = a.box;
+    const padX = (b.maxX - b.minX) * oc.width * 0.08;
+    const padTop = (b.maxY - b.minY) * oc.height * 0.12;
+    const padBot = (b.maxY - b.minY) * oc.height * 0.06;
+    const x = b.minX * oc.width - padX, y = b.minY * oc.height - padTop;
+    const w = (b.maxX - b.minX) * oc.width + padX * 2, h = (b.maxY - b.minY) * oc.height + padTop + padBot;
+    const label = "#" + (k + 1) + " · " + a.overall + "分" + (a.age ? " · " + a.age.age + "岁" : "");
+    ctx.save();
+    ctx.font = font;
+    const tw = ctx.measureText(label).width;
+    ctx.restore();
+    const pw = tw + fs * 0.9, ph = fs * 1.55;
+    const lx = clamp(x + w / 2 - pw / 2, 2, Math.max(2, oc.width - pw - 2));
+    let ly = y - ph - 3 * unit;
+    if (ly < 2) ly = Math.min(oc.height - ph - 2, y + 3 * unit);
+    return { a, k, x, y, w, h, label, pw, ph, lx, ly, selected: k === selectedIdx };
+  });
+  // 2) 标签互相重叠时，把靠右的标签向上（空间不够则向下）错开
+  const overlaps = (p, q) => p.lx < q.lx + q.pw && q.lx < p.lx + p.pw && p.ly < q.ly + q.ph && q.ly < p.ly + p.ph;
+  const gap = 3 * unit;
+  for (let iter = 0; iter < 12; iter++) {
+    let moved = false;
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const p = items[i], q = items[j];
+        if (!overlaps(p, q)) continue;
+        const up = Math.min(p.ly, q.ly) - q.ph - gap;
+        if (up >= 2) q.ly = up;
+        else q.ly = Math.min(oc.height - q.ph - 2, Math.max(p.ly, q.ly) + q.ph + gap);
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  // 3) 画框
+  for (const it of items) {
+    const color = FACE_COLORS[it.k % FACE_COLORS.length];
+    ctx.save();
+    ctx.lineWidth = Math.max(2, (it.selected ? 4 : 2.4) * unit);
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = it.selected ? 1 : 0.85;
+    const r = Math.min(it.w, it.h) * 0.12;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(it.x, it.y, it.w, it.h, r); else ctx.rect(it.x, it.y, it.w, it.h);
+    ctx.stroke();
+    if (it.selected) {
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+    ctx.restore();
+    it.a._hitBox = { x: it.x, y: it.y, w: it.w, h: it.h, lx: it.lx, ly: it.ly, pw: it.pw, ph: it.ph };
+  }
+  // 4) 画标签（选中的最后画，保证在最上层）
+  const order = items.filter((it) => !it.selected).concat(items.filter((it) => it.selected));
+  for (const it of order) {
+    const color = FACE_COLORS[it.k % FACE_COLORS.length];
+    ctx.save();
+    ctx.font = font;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = it.selected ? 1 : 0.92;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(it.lx, it.ly, it.pw, it.ph, it.ph / 2); else ctx.rect(it.lx, it.ly, it.pw, it.ph);
+    ctx.fill();
+    if (it.selected) { ctx.lineWidth = Math.max(1.5, 2 * unit); ctx.strokeStyle = "#ffffff"; ctx.stroke(); }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#ffffff";
+    ctx.textBaseline = "middle";
+    ctx.fillText(it.label, it.lx + fs * 0.45, it.ly + it.ph / 2 + fs * 0.05);
+    ctx.restore();
+  }
+}
+
 function drawOverlay() {
   const oc = els.overlayCanvas;
   const ctx = oc.getContext("2d");
   ctx.clearRect(0, 0, oc.width, oc.height);
+  if (groupPeople.length > 1) drawFaceBoxes(ctx, oc);
   if (!showLandmarks || !lastAnalysis) return;
   const P = lastAnalysis.landmarksPx;
   const unit = Math.max(oc.width, oc.height) / 600;
@@ -841,13 +961,111 @@ function animateNumber(el, target, duration) {
   requestAnimationFrame(tick);
 }
 
-function renderResult(canvas, a) {
+// ---------------------------------------------------------------- 多人合照
+let groupPeople = [];
+let selectedIdx = 0;
+let groupCanvas = null;
+
+function renderGroup(canvas, people) {
+  groupCanvas = canvas;
+  groupPeople = people;
+  const multi = people.length > 1;
+  els.groupSummary.classList.toggle("hidden", !multi);
+  els.detailHeader.classList.toggle("hidden", !multi);
+  els.photoHint.classList.toggle("hidden", !multi);
+  if (multi) {
+    els.groupCount.textContent = "共检测到 " + people.length + " 人";
+    els.peopleList.innerHTML = "";
+    people.forEach((a, k) => {
+      const color = FACE_COLORS[k % FACE_COLORS.length];
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "person-row";
+      row.style.setProperty("--pc", color);
+      row.setAttribute("data-idx", String(k));
+      const thumb = makeThumb(canvas, a.landmarksPx, 112);
+      thumb.className = "person-thumb";
+      const num = document.createElement("span");
+      num.className = "person-num";
+      num.textContent = "#" + (k + 1);
+      const info = document.createElement("span");
+      info.className = "person-info";
+      const stats = document.createElement("span");
+      stats.className = "person-stats";
+      stats.innerHTML = '<b class="person-score"></b><span class="person-age"></span>';
+      stats.querySelector(".person-score").textContent = a.overall + " 分";
+      stats.querySelector(".person-age").textContent = a.age ? "🎂 " + a.age.age + " 岁" : "年龄 —";
+      const tag = document.createElement("span");
+      tag.className = "person-tag";
+      tag.textContent = badgeFor(a);
+      info.appendChild(stats);
+      info.appendChild(tag);
+      const arrow = document.createElement("span");
+      arrow.className = "person-arrow";
+      arrow.textContent = "›";
+      row.appendChild(num);
+      row.appendChild(thumb);
+      row.appendChild(info);
+      row.appendChild(arrow);
+      row.addEventListener("click", () => selectPerson(k, true));
+      els.peopleList.appendChild(row);
+    });
+  } else {
+    els.peopleList.innerHTML = "";
+  }
+  selectPerson(0, false);
+  show(els.result);
+}
+
+function selectPerson(k, scrollToDetail) {
+  if (!groupPeople[k]) return;
+  selectedIdx = k;
+  const multi = groupPeople.length > 1;
+  const rows = els.peopleList.querySelectorAll(".person-row");
+  rows.forEach((row, i) => {
+    row.classList.toggle("active", i === k);
+    row.setAttribute("aria-pressed", String(i === k));
+  });
+  if (multi) {
+    const color = FACE_COLORS[k % FACE_COLORS.length];
+    els.detailBadge.textContent = "#" + (k + 1);
+    els.detailBadge.style.background = color;
+    els.detailTitle.textContent = "#" + (k + 1) + " 号人物详细分析";
+  }
+  renderPerson(groupPeople[k]);
+  drawOverlay();
+  if (scrollToDetail && multi) {
+    els.detailHeader.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+els.overlayCanvas.addEventListener("click", (ev) => {
+  if (groupPeople.length < 2) return;
+  const oc = els.overlayCanvas;
+  const rect = oc.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) * (oc.width / rect.width);
+  const y = (ev.clientY - rect.top) * (oc.height / rect.height);
+  let hit = -1, bestD = Infinity;
+  groupPeople.forEach((a, k) => {
+    const b = a._hitBox;
+    if (!b) return;
+    const inBox = x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+    const inLabel = x >= b.lx && x <= b.lx + b.pw && y >= b.ly && y <= b.ly + b.ph;
+    if (inBox || inLabel) {
+      const d = Math.hypot(x - (b.x + b.w / 2), y - (b.y + b.h / 2));
+      if (d < bestD) { bestD = d; hit = k; }
+    }
+  });
+  if (hit >= 0) selectPerson(hit, false);
+});
+
+function renderPerson(a) {
   lastAnalysis = a;
   showLandmarks = false;
   els.btnToggle.setAttribute("aria-pressed", "false");
   els.toggleText.textContent = "显示人脸关键点";
   els.legend.classList.add("hidden");
-  drawPhoto(canvas);
+  drawPhoto(groupCanvas);
   drawOverlay();
 
   const C = 2 * Math.PI * 86;
@@ -864,7 +1082,6 @@ function renderResult(canvas, a) {
   const pose = a.metrics.pose;
   if (a.turned) notes.push("⚠️ 检测到头部偏转较大（左右 " + Math.abs(pose.yaw).toFixed(0) + "°，上下 " + Math.abs(pose.pitch).toFixed(0) + "°），分数可能不准确，建议正对镜头重新拍摄。");
   else if (Math.abs(pose.yaw) > 15) notes.push("头部略有侧转（约 " + Math.abs(pose.yaw).toFixed(0) + "°），已通过 3D 姿态校正，正对镜头会更准确。");
-  if (a.faceCount > 1) notes.push("检测到 " + a.faceCount + " 张人脸，已为画面中最大的一张评分。");
   els.poseNote.classList.toggle("warn", a.turned);
   if (notes.length) { els.poseNote.textContent = notes.join(" "); els.poseNote.classList.remove("hidden"); }
   else els.poseNote.classList.add("hidden");
@@ -906,7 +1123,6 @@ function renderResult(canvas, a) {
     bars.push([div.querySelector(".bar span"), sub.score]);
   }
   setTimeout(() => { for (const [bar, score] of bars) bar.style.width = score + "%"; }, 80);
-  show(els.result);
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -952,7 +1168,7 @@ async function handleFile(file) {
       const fileset = await FilesetResolver.forVisionTasks(MP_WASM);
       lm = await FaceLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: MP_MODEL, delegate: "CPU" },
-        runningMode: "IMAGE", numFaces: 3, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
+        runningMode: "IMAGE", numFaces: MAX_FACES, minFaceDetectionConfidence: 0.35, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
       });
       landmarkerPromise = Promise.resolve(lm);
       result = lm.detect(canvas);
@@ -970,12 +1186,31 @@ async function handleFile(file) {
     return;
   }
   try {
-    els.loadingText.textContent = "正在运行颜值神经网络、预测年龄并分析肤质…";
+    const order = facesLeftToRight(result);
+    const n = order.length;
+    if (n > 1) els.loadingText.textContent = "检测到 " + n + " 张人脸，正在分析第 1 / " + n + " 张人脸…";
+    else els.loadingText.textContent = "正在运行颜值神经网络、预测年龄并分析肤质…";
     await new Promise((r) => setTimeout(r, 20));
-    const a = await analyze(canvas, result, session, ageSession);
-    a.timing = { detectMs: Math.round(detMs), aiMs: Math.round(a.aiMs), ageMs: Math.round(a.ageMs), totalMs: Math.round(performance.now() - tStart) };
-    window.__lastAnalysis = a;
-    renderResult(canvas, a);
+    const people = [];
+    for (let k = 0; k < n; k++) {
+      if (n > 1) {
+        els.loadingText.textContent = "正在分析第 " + (k + 1) + " / " + n + " 张人脸…";
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const a = await analyze(canvas, result, session, ageSession, order[k]);
+      a.personNo = k + 1;
+      people.push(a);
+    }
+    const timing = {
+      detectMs: Math.round(detMs),
+      aiMs: Math.round(people.reduce((s, a) => s + a.aiMs, 0)),
+      ageMs: Math.round(people.reduce((s, a) => s + a.ageMs, 0)),
+      totalMs: Math.round(performance.now() - tStart),
+    };
+    people.forEach((a) => { a.timing = timing; });
+    window.__lastAnalysis = people[0];
+    window.__lastPeople = people;
+    renderGroup(canvas, people);
   } catch (e) {
     console.error(e);
     showError("分析失败", "这张照片暂时无法完成分析，请换一张清晰的正面照片再试试～");
@@ -1007,7 +1242,8 @@ els.btnToggle.addEventListener("click", () => {
 
 els.btnAgain.addEventListener("click", () => {
   lastAnalysis = null;
+  groupPeople = [];
   show(els.home);
 });
 
-window.__faceScore = { handleFile, analyze, modelsReady: () => modelsReady };
+window.__faceScore = { handleFile, analyze, modelsReady: () => modelsReady, selectPerson, people: () => groupPeople };
