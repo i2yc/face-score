@@ -141,3 +141,28 @@ h3{font-size:17px;margin:0 0 14px}
 .ai-raw{margin:0 0 6px;font-size:14px;font-weight:600;color:#4a4360;line-height:1.5}
 .muted-small{margin:0;font-size:12px;color:#8a8199;line-height:1.55}
 .pose-note.warn{color:#b91c1c;background:#fef2f2}
+
+/* v3 年龄预测 */
+.age-card{display:flex;gap:14px;align-items:flex-start;overflow:hidden}
+.age-icon{
+  flex:none;width:52px;height:52px;border-radius:16px;font-size:26px;
+  display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,#eef0ff,#fff0f6);border:1px solid #f1e3f0;
+}
+.age-main{flex:1;min-width:0}
+.age-title{font-weight:700;font-size:16px}
+.age-title small{font-weight:400;color:var(--muted);font-size:12px;margin-left:4px}
+.age-value{display:flex;align-items:baseline;gap:4px;margin:4px 0 6px}
+.age-num{
+  font-size:44px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;
+  background:linear-gradient(135deg,var(--indigo),var(--rose));-webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.age-unit{font-size:16px;font-weight:600;color:#4a4360}
+.age-meta{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center}
+.age-range{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.age-tag{
+  display:inline-block;padding:3px 10px;border-radius:99px;font-size:12.5px;font-weight:600;
+  color:#be4b86;background:linear-gradient(135deg,#eef0ff,#fff0f6);border:1px solid #f6d9ea;
+}
+.age-note{margin:8px 0 0;font-size:12px;color:#8a8199;line-height:1.55}
+.age-card.unavailable .age-num{opacity:.6}

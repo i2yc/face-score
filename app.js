@@ -1,6 +1,7 @@
 // 颜值打分 v2 · 100% 本地运行
 // 1) Google MediaPipe Face Landmarker：478 个 3D 关键点 + 头部姿态矩阵 + blendshapes
 // 2) SCUT-FBP5500 ResNet-18 颜值回归模型（FP16 ONNX，托管在本站 models/），通过 onnxruntime-web 在浏览器中推理
+// 3) MiVOLO v2 年龄估计模型（4-bit 权重 + FP16，ONNX，托管在本站 models/），同样通过 onnxruntime-web 本地推理
 
 const MP_VERSION = "1.5.0";
 const MP_ESM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERSION + "/vision_bundle.mjs";
@@ -10,6 +11,7 @@ const ORT_VERSION = "1.31.1";
 const ORT_ESM = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/ort.wasm.min.mjs";
 const ORT_DIST = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/";
 const BEAUTY_MODEL = "models/scut_resnet18_beauty_fp16.onnx";
+const AGE_MODEL = "models/mivolo_v2_age_q4f16.onnx";
 const MAX_SIDE = 1024;
 
 const $ = (id) => document.getElementById(id);
@@ -26,6 +28,7 @@ const els = {
   ringFg: $("ringFg"), scoreNum: $("scoreNum"), badge: $("badge"), comment: $("comment"),
   poseNote: $("poseNote"), subs: $("subs"), btnAgain: $("btnAgain"),
   cropCanvas: $("cropCanvas"), aiRaw: $("aiRaw"),
+  ageCard: $("ageCard"), ageNum: $("ageNum"), ageRange: $("ageRange"), ageTag: $("ageTag"),
 };
 
 // ---------------------------------------------------------------- 模型加载
@@ -33,6 +36,7 @@ let mpModule = null;
 let landmarkerPromise = null;
 let ort = null;
 let beautyPromise = null;
+let agePromise = null;
 
 function setModelStatus(state, text) {
   els.modelStatus.classList.remove("ready", "loading", "error");
@@ -60,16 +64,29 @@ async function createLandmarker() {
   }
 }
 
-async function createBeautySession() {
+async function loadOrt() {
   if (!ort) ort = await import(/* @vite-ignore */ ORT_ESM);
   ort.env.wasm.wasmPaths = ORT_DIST;
   // GitHub Pages 无法设置 COOP/COEP，使用单线程 WASM，兼容所有手机浏览器
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
-  const resp = await fetch(BEAUTY_MODEL);
-  if (!resp.ok) throw new Error("beauty model HTTP " + resp.status);
+  return ort;
+}
+
+async function createOnnxSession(url, label) {
+  await loadOrt();
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(label + " model HTTP " + resp.status);
   const buf = await resp.arrayBuffer();
   return await ort.InferenceSession.create(buf, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
+}
+
+async function createBeautySession() {
+  return await createOnnxSession(BEAUTY_MODEL, "beauty");
+}
+
+async function createAgeSession() {
+  return await createOnnxSession(AGE_MODEL, "age");
 }
 
 function getLandmarker() {
@@ -84,6 +101,12 @@ function getBeautySession() {
   }
   return beautyPromise;
 }
+function getAgeSession() {
+  if (!agePromise) {
+    agePromise = createAgeSession().catch((e) => { agePromise = null; throw e; });
+  }
+  return agePromise;
+}
 
 let modelsReady = false;
 async function loadAllModels(onProgress) {
@@ -93,9 +116,17 @@ async function loadAllModels(onProgress) {
     const lm = await getLandmarker();
     if (onProgress) onProgress("正在加载 SCUT-FBP5500 颜值神经网络…");
     const session = await getBeautySession();
+    if (onProgress) onProgress("正在加载 MiVOLO 年龄预测模型…");
+    // 年龄模型加载失败不影响颜值评分
+    let ageSession = null;
+    try {
+      ageSession = await getAgeSession();
+    } catch (e) {
+      console.warn("年龄模型加载失败，仅显示颜值评分", e);
+    }
     modelsReady = true;
-    setModelStatus("ready", "AI 模型已就绪 · 全部本地分析");
-    return { lm, session };
+    setModelStatus("ready", ageSession ? "AI 模型已就绪 · 颜值 + 年龄 · 全部本地分析" : "颜值模型已就绪 · 年龄模型暂不可用");
+    return { lm, session, ageSession };
   } catch (e) {
     setModelStatus("error", "AI 模型加载失败，请检查网络后重试");
     throw e;
@@ -285,6 +316,79 @@ async function runBeautyModel(session, crop) {
     scores.push(res.score.data[0]);
   }
   return { raw: (scores[0] + scores[1]) / 2, single: scores[0], mirror: scores[1] };
+}
+
+// ---------------------------------------------------------------- 年龄预测（MiVOLO v2）
+// 预处理与 MiVOLO 官方一致：人脸框裁剪 → 按比例缩放并居中黑边填充到 384×384（letterbox）→ RGB → /255
+// → ImageNet 均值/方差归一化。模型输入 [1, 6, 384, 384] = 人脸 3 通道 + 身体 3 通道；
+// 单张自拍没有单独的身体框，按官方做法用“无身体”输入：全黑图像归一化后的值。
+const AGE_SIZE = 384;
+const AGE_TOP_EXTEND = 0.15; // 人脸检测框通常比关键点最高点（额头）再高约 15% 脸高，这里补齐
+
+function ageFaceBox(P) {
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const p of P) { xmin = Math.min(xmin, p.x); xmax = Math.max(xmax, p.x); ymin = Math.min(ymin, p.y); ymax = Math.max(ymax, p.y); }
+  const lh = ymax - ymin;
+  return { x0: xmin, y0: ymin - AGE_TOP_EXTEND * lh, x1: xmax, y1: ymax };
+}
+
+function ageLetterboxTensor(canvas, box) {
+  // 裁剪人脸框；超出图片范围的部分填黑
+  const x0 = Math.round(box.x0), y0 = Math.round(box.y0);
+  const cw = Math.max(1, Math.round(box.x1) - x0), ch = Math.max(1, Math.round(box.y1) - y0);
+  const crop = document.createElement("canvas");
+  crop.width = cw; crop.height = ch;
+  const cctx = crop.getContext("2d");
+  cctx.fillStyle = "#000000";
+  cctx.fillRect(0, 0, cw, ch);
+  cctx.drawImage(canvas, -x0, -y0);
+
+  const S = AGE_SIZE;
+  const r = Math.min(S / ch, S / cw);
+  const nw = Math.round(cw * r), nh = Math.round(ch * r);
+  const dw = (S - nw) / 2, dh = (S - nh) / 2;
+  const left = Math.round(dw - 0.1), top = Math.round(dh - 0.1);
+  const lb = document.createElement("canvas");
+  lb.width = S; lb.height = S;
+  const lctx = lb.getContext("2d", { willReadFrequently: true });
+  lctx.fillStyle = "#000000";
+  lctx.fillRect(0, 0, S, S);
+  lctx.imageSmoothingEnabled = true;
+  lctx.imageSmoothingQuality = "high";
+  lctx.drawImage(crop, 0, 0, cw, ch, left, top, nw, nh);
+
+  const d = lctx.getImageData(0, 0, S, S).data;
+  const plane = S * S;
+  const out = new Float32Array(6 * plane);
+  for (let c = 0; c < 3; c++) {
+    const blackNorm = (0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+    out.fill(blackNorm, (3 + c) * plane, (4 + c) * plane);
+  }
+  for (let i = 0; i < plane; i++) {
+    for (let c = 0; c < 3; c++) out[c * plane + i] = (d[i * 4 + c] / 255 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+  }
+  crop.width = 0; crop.height = 0; lb.width = 0; lb.height = 0;
+  return out;
+}
+
+async function runAgeModel(ageSession, canvas, P) {
+  const box = ageFaceBox(P);
+  const data = ageLetterboxTensor(canvas, box);
+  const t = new ort.Tensor("float32", data, [1, 6, AGE_SIZE, AGE_SIZE]);
+  const res = await ageSession.run({ faces_bodies: t });
+  const raw = Number(res.age.data[0]);
+  if (!Number.isFinite(raw)) throw new Error("age NaN");
+  return { raw, age: Math.round(clamp(raw, 1, 100)), box };
+}
+
+function ageTagFor(age) {
+  if (age < 13) return "朝气蓬勃的小朋友 🧒";
+  if (age < 18) return "青春少年感 🌱";
+  if (age < 26) return "活力满满的青年 ✨";
+  if (age < 36) return "自信从容的轻熟风 🌟";
+  if (age < 50) return "成熟稳重有魅力 🍷";
+  if (age < 65) return "优雅知性气质 🍂";
+  return "岁月沉淀的智慧 🍵";
 }
 
 // ---------------------------------------------------------------- 皮肤区域分析
@@ -504,7 +608,7 @@ function smileCurve(smile) {
 
 const WEIGHTS = { ai: 0.55, sym: 0.13, prop: 0.12, skin: 0.12, expr: 0.08 };
 
-async function analyze(canvas, result, session) {
+async function analyze(canvas, result, session, ageSession) {
   // 多人脸取最大
   let faceIdx = 0, bestArea = -1;
   result.faceLandmarks.forEach((lms, i) => {
@@ -522,6 +626,18 @@ async function analyze(canvas, result, session) {
   const crop = alignedCrop(canvas, g.P, g.pose.roll);
   const ai = await runBeautyModel(session, crop);
   const aiMs = performance.now() - t0;
+
+  let age = null;
+  const tAge = performance.now();
+  if (ageSession) {
+    try {
+      age = await runAgeModel(ageSession, canvas, g.P);
+    } catch (e) {
+      console.warn("年龄预测失败", e);
+      age = null;
+    }
+  }
+  const ageMs = performance.now() - tAge;
 
   const aiScore = aiToScore(ai.raw);
   const symScore = qToScore(g.symQ);
@@ -542,7 +658,7 @@ async function analyze(canvas, result, session) {
   ];
 
   return {
-    overall, subs, ai, aiScore, crop, aiMs, turned,
+    overall, subs, ai, aiScore, crop, aiMs, age, ageMs, turned,
     faceIdx, faceCount: result.faceLandmarks.length,
     metrics: {
       pose: g.pose, asym: g.asym, thirds: g.thirds, fifths: g.fifths, skin,
@@ -758,6 +874,21 @@ function renderResult(canvas, a) {
   cc.getContext("2d").drawImage(a.crop, 0, 0);
   els.aiRaw.textContent = "AI 模型原始评分：" + a.ai.raw.toFixed(2) + " / 5 → " + a.aiScore + " 分";
 
+  // AI 预测年龄
+  if (a.age) {
+    const age = a.age.age;
+    els.ageNum.textContent = String(age);
+    const lo = Math.max(1, age - 4), hi = age + 4;
+    els.ageRange.textContent = "参考范围 约 " + lo + "–" + hi + " 岁";
+    els.ageTag.textContent = ageTagFor(age);
+    els.ageCard.classList.remove("unavailable");
+  } else {
+    els.ageNum.textContent = "—";
+    els.ageRange.textContent = "年龄模型暂不可用";
+    els.ageTag.textContent = "不影响颜值评分";
+    els.ageCard.classList.add("unavailable");
+  }
+
   els.subs.innerHTML = "";
   const bars = [];
   const m = { ...a.metrics, aiRaw: a.ai.raw };
@@ -798,9 +929,9 @@ async function handleFile(file) {
   lp.width = canvas.width; lp.height = canvas.height;
   lp.getContext("2d").drawImage(canvas, 0, 0);
 
-  let lm, session;
+  let lm, session, ageSession;
   try {
-    ({ lm, session } = await loadAllModels((t) => { els.loadingText.textContent = t; }));
+    ({ lm, session, ageSession } = await loadAllModels((t) => { els.loadingText.textContent = t; }));
   } catch (e) {
     console.error(e);
     busy = false;
@@ -839,10 +970,10 @@ async function handleFile(file) {
     return;
   }
   try {
-    els.loadingText.textContent = "正在运行颜值神经网络并分析肤质…";
+    els.loadingText.textContent = "正在运行颜值神经网络、预测年龄并分析肤质…";
     await new Promise((r) => setTimeout(r, 20));
-    const a = await analyze(canvas, result, session);
-    a.timing = { detectMs: Math.round(detMs), aiMs: Math.round(a.aiMs), totalMs: Math.round(performance.now() - tStart) };
+    const a = await analyze(canvas, result, session, ageSession);
+    a.timing = { detectMs: Math.round(detMs), aiMs: Math.round(a.aiMs), ageMs: Math.round(a.ageMs), totalMs: Math.round(performance.now() - tStart) };
     window.__lastAnalysis = a;
     renderResult(canvas, a);
   } catch (e) {
